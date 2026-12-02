@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Hybrid packages now record the password KDF and its parameters, and decryption uses them instead of whichever KDF is installed locally (issue #4).
+- `decrypt_with_pqc` accepts maximum-size payloads; the limit now allows for the 16-byte AES-GCM tag (issue #4).
+- Password-only packages are no longer labelled hybrid/PQC; PQC metadata is only written when a KEM secret was actually used (issue #4).
+- `PostQuantumCrypto(allow_fallback=False)` now raises if every PQC backend fails to initialise, instead of silently using RSA-4096 (issue #4).
+- `secure_zero_memory` no longer raises `UnboundLocalError` (this also broke the exit cleanup and two tests).
+- Stored KDF parameters are range-checked, and an unknown or unavailable KDF raises a clear error instead of deriving a wrong key.
+- An empty `kem_public_key` is rejected rather than silently downgrading to password-only; decrypting a PQC package without `kem_secret_key` now raises a clear error.
+
 ## [0.15.6] - 2026-09-27
 
 ### Note

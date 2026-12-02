@@ -21,6 +21,7 @@ import secrets
 import logging
 import platform
 import ctypes
+import ctypes.util
 import mmap
 from typing import Union, List, Dict, Any, Optional
 from pathlib import Path
@@ -536,7 +537,6 @@ def secure_zero_memory(data: Union[bytearray, bytes]) -> None:
                 ctypes.windll.kernel32.MemoryBarrier()
             else:
                 try:
-                    import ctypes.util
                     libc = ctypes.CDLL(ctypes.util.find_library("c"))
                     if hasattr(libc, '__sync_synchronize'):
                         libc.__sync_synchronize()

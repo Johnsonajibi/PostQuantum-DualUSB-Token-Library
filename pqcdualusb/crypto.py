@@ -396,49 +396,82 @@ def _derive_key(passphrase: str, salt: bytes) -> tuple[bytes, dict]:
             secure_zero_memory(bytearray(passphrase_bytes))
 
 
+# Upper bounds on KDF parameters read from untrusted backup/package files, so a
+# crafted file cannot force an enormous memory/CPU allocation (DoS).
+_MAX_SCRYPT_N = 2**22
+_MAX_SCRYPT_R = 32
+_MAX_SCRYPT_P = 16
+_MAX_ARGON2_TIME = 32
+_MAX_ARGON2_MEMORY_KIB = 2**21  # 2 GiB
+_MAX_ARGON2_PARALLELISM = 32
+
+
 def _derive_key_with_stored_params(passphrase: str, salt: bytes, kdf_params: dict) -> bytes:
     """
-    Re-derive a key using the KDF parameters that were stored alongside a backup.
+    Re-derive a key using the KDF parameters stored alongside a backup or
+    hybrid package.
 
-    This must be used for restore/verify operations so that backups created with
-    different KDF parameters (e.g. an older scrypt n value, or Argon2 vs scrypt)
-    can still be decrypted correctly.
+    The stored parameters are authoritative: the KDF is never chosen from what
+    happens to be installed. If the stored KDF is unknown or cannot be run here,
+    a ValueError is raised instead of silently deriving a different key.
 
     Args:
         passphrase: The user passphrase.
         salt: The salt bytes read from the backup.
-        kdf_params: The 'kdf' dict stored in the backup JSON, e.g.
+        kdf_params: The stored KDF dict, e.g.
                     {"kdf": "scrypt", "n": 32768, "r": 8, "p": 1}  or
-                    {"kdf": "argon2id", "time_cost": 4, ...}
+                    {"kdf": "argon2id", "time_cost": 4, "memory_cost": 65536, "parallelism": 2}
+
+    Raises:
+        ValueError: unsupported/unavailable KDF or out-of-range parameters.
     """
-    passphrase_bytes = passphrase.encode('utf-8')
+    if not isinstance(kdf_params, dict):
+        raise ValueError("KDF parameters must be a dictionary")
     kdf_name = kdf_params.get("kdf", "scrypt")
 
     try:
-        with SecureMemory(len(passphrase_bytes) + SecurityConfig.AES_KEY_SIZE) as secure_buf:
-            secure_buf[:len(passphrase_bytes)] = passphrase_bytes
-
-            if kdf_name == "argon2id" and HAS_ARGON2:
-                key = hash_secret_raw(
-                    bytes(secure_buf[:len(passphrase_bytes)]),
-                    salt,
-                    time_cost=kdf_params.get("time_cost", SecurityConfig.ARGON2_TIME_COST),
-                    memory_cost=kdf_params.get("memory_cost", SecurityConfig.ARGON2_MEMORY_COST),
-                    parallelism=kdf_params.get("parallelism", SecurityConfig.ARGON2_PARALLELISM),
-                    hash_len=SecurityConfig.AES_KEY_SIZE,
-                    type=Argon2Type.ID
+        if kdf_name == "argon2id":
+            if not HAS_ARGON2:
+                raise ValueError(
+                    "Data was encrypted with Argon2id but argon2-cffi is not installed "
+                    "(pip install argon2-cffi)"
                 )
-                return key
-            else:
-                # scrypt (or argon2 requested but library unavailable — fall back)
-                n = int(kdf_params.get("n", 2**18))
-                r = int(kdf_params.get("r", 8))
-                p = int(kdf_params.get("p", 1))
-                kdf = Scrypt(salt=salt, length=SecurityConfig.AES_KEY_SIZE, n=n, r=r, p=p)
-                return kdf.derive(bytes(secure_buf[:len(passphrase_bytes)]))
-    finally:
-        if 'passphrase_bytes' in locals():
-            secure_zero_memory(bytearray(passphrase_bytes))
+            time_cost = int(kdf_params.get("time_cost", SecurityConfig.ARGON2_TIME_COST))
+            memory_cost = int(kdf_params.get("memory_cost", SecurityConfig.ARGON2_MEMORY_COST))
+            parallelism = int(kdf_params.get("parallelism", SecurityConfig.ARGON2_PARALLELISM))
+            if not (1 <= time_cost <= _MAX_ARGON2_TIME
+                    and 8 <= memory_cost <= _MAX_ARGON2_MEMORY_KIB
+                    and 1 <= parallelism <= _MAX_ARGON2_PARALLELISM):
+                raise ValueError("Argon2id parameters out of accepted range")
+        elif kdf_name == "scrypt":
+            if not HAS_CRYPTOGRAPHY:
+                raise ValueError("The 'cryptography' package is required for scrypt")
+            n = int(kdf_params.get("n", 2**18))
+            r = int(kdf_params.get("r", 8))
+            p = int(kdf_params.get("p", 1))
+            if not (2 <= n <= _MAX_SCRYPT_N and n & (n - 1) == 0
+                    and 1 <= r <= _MAX_SCRYPT_R and 1 <= p <= _MAX_SCRYPT_P):
+                raise ValueError("scrypt parameters out of accepted range")
+        else:
+            raise ValueError(f"Unsupported KDF: {kdf_name!r}")
+    except (TypeError, OverflowError) as e:
+        raise ValueError(f"Invalid KDF parameters: {e}")
+
+    passphrase_bytes = passphrase.encode('utf-8')
+    with SecureMemory(len(passphrase_bytes) + SecurityConfig.AES_KEY_SIZE) as secure_buf:
+        secure_buf[:len(passphrase_bytes)] = passphrase_bytes
+        pw = bytes(secure_buf[:len(passphrase_bytes)])
+        if kdf_name == "argon2id":
+            return hash_secret_raw(
+                pw, salt,
+                time_cost=time_cost,
+                memory_cost=memory_cost,
+                parallelism=parallelism,
+                hash_len=SecurityConfig.AES_KEY_SIZE,
+                type=Argon2Type.ID,
+            )
+        return Scrypt(salt=salt, length=SecurityConfig.AES_KEY_SIZE, n=n, r=r, p=p).derive(pw)
+
 
 class PqcBackend(Enum):
     """Post-quantum cryptography backend types."""
@@ -555,6 +588,15 @@ class PostQuantumCrypto:
                     _secure_log('debug', 'OQS fallback algorithms unavailable')
                     pass
         
+        # Every available PQC backend either was absent or failed to initialise.
+        # Only drop to classical crypto if the caller explicitly allowed it.
+        if not allow_fallback:
+            raise RuntimeError(
+                "All post-quantum backends failed to initialise and "
+                "allow_fallback=False. Fix the PQC backend installation, or pass "
+                "allow_fallback=True to accept classical crypto (NOT quantum-safe)."
+            )
+
         # Final fallback to classical cryptography with loud warning
         self.backend = PqcBackend.NONE
         
@@ -582,7 +624,7 @@ class PostQuantumCrypto:
         Mechanism' - fancy crypto speak for "secure key exchange that quantum
         computers can't break."
         
-        Returns a tuple: (public_key, secret_key)
+        Returns a tuple: (secret_key, public_key)
         """
         def _generate_keypair():
             # Try our backends in priority order: C++ → Rust → OQS → Classical
@@ -891,6 +933,10 @@ class PostQuantumCrypto:
             return _verify()
 
 
+_MAX_PLAINTEXT_SIZE = 100 * 1024 * 1024
+_GCM_TAG_SIZE = 16
+
+
 class HybridCrypto:
     """
     Hybrid classical + post-quantum cryptography.
@@ -909,70 +955,57 @@ class HybridCrypto:
         # Check if power analysis protection is available
         self.power_protection_enabled = POWER_ANALYSIS_PROTECTION
     
-    def derive_hybrid_key(self, passphrase: str, salt: bytes, pq_shared_secret: bytes = None) -> bytes:
+    def derive_hybrid_key(self, passphrase: str, salt: bytes, pq_shared_secret: bytes = None,
+                          kdf_params: Dict[str, Any] = None) -> bytes:
         """
         Mix classical and quantum-safe entropy to derive an encryption key.
-        
+
         We take a passphrase (classical) and optionally a PQC shared secret,
         then combine them in a secure way to get the final encryption key.
-        
+
         Args:
             passphrase: User's password
             salt: Random salt for key derivation
             pq_shared_secret: Optional PQC shared secret from Kyber
-            
+            kdf_params: Stored KDF parameters (from a package). When given they
+                        are used verbatim instead of the locally preferred KDF.
+
         Returns: A 32-byte encryption key
         """
+        if kdf_params is not None:
+            classical_key = _derive_key_with_stored_params(passphrase, salt, kdf_params)
+        else:
+            classical_key = self._derive_classical_key(passphrase, salt)
+        return self._combine_keys(classical_key, pq_shared_secret)
+
+    @staticmethod
+    def _combine_keys(classical_key: bytes, pq_shared_secret: bytes = None) -> bytes:
+        """Combine the password-derived key with an optional PQC shared secret."""
         if not pq_shared_secret:
-            # No PQC secret available, use classical derivation
-            return self._derive_classical_key(passphrase, salt)
-        
-        # Hybrid mode: combine both entropy sources
-        classical_key = self._derive_classical_key(passphrase, salt)
+            # No PQC secret: password-only key
+            return classical_key
 
         # Mix classical key + PQC shared secret with a domain separator.
-        # Use the full combined_input so the domain tag is included in the hash.
         pq_padded = pq_shared_secret[:32] if len(pq_shared_secret) >= 32 else pq_shared_secret.ljust(32, b'\x00')
         combined_input = classical_key + pq_padded + b"PQC_HYBRID_V1"
         return hashlib.sha256(combined_input).digest()
-    
+
     def _derive_classical_key(self, passphrase: str, salt: bytes) -> bytes:
+        """Derive a key from the passphrase using the preferred local KDF."""
+        return self._derive_classical_key_with_params(passphrase, salt)[0]
+
+    def _derive_classical_key_with_params(self, passphrase: str, salt: bytes) -> Tuple[bytes, Dict[str, Any]]:
         """
-        Derive encryption key from passphrase using Argon2id.
-        
-        - Memory-hard (resistant to GPU/ASIC attacks)
-        - Time-hard (slows down brute force)
-        - Side-channel resistant
-        
-        Falls back to Scrypt if Argon2 isn't available.
+        Derive a key from the passphrase and report which KDF/params were used.
+
+        Argon2id when available (memory-hard), scrypt otherwise. The returned
+        params must be stored with the ciphertext so decryption does not depend
+        on which libraries happen to be installed later.
         """
-        if HAS_ARGON2:
-            # Use Argon2id for password hashing
-            params = SecurityConfig.get_argon2_params()
-            return hash_secret_raw(
-                passphrase.encode('utf-8'),
-                salt,
-                time_cost=params["time_cost"],
-                memory_cost=params["memory_cost"],
-                parallelism=params["parallelism"],
-                hash_len=SecurityConfig.AES_KEY_SIZE,
-                type=Argon2Type.ID
-            )
-        else:
-            # Scrypt fallback
-            if not HAS_CRYPTOGRAPHY:
-                raise RuntimeError("No key derivation libraries available")
-            
-            # Note: Scrypt doesn't take an algorithm parameter in cryptography library
-            kdf = Scrypt(
-                salt=salt,
-                length=SecurityConfig.AES_KEY_SIZE,  # 32 bytes for AES-256
-                n=2**18,  # 262144 iterations - CPU cost
-                r=8,  # Block size - memory cost
-                p=1  # Parallelization factor
-            )
-            return kdf.derive(passphrase.encode('utf-8'))
-    
+        if not HAS_CRYPTOGRAPHY and not HAS_ARGON2:
+            raise RuntimeError("No key derivation libraries available")
+        return _derive_key(passphrase, salt)
+
     def encrypt_with_pqc(self, data: bytes, passphrase: str, kem_public_key: bytes = None) -> Dict[str, Any]:
         """
         Encrypt data using hybrid classical + PQC encryption.
@@ -1002,14 +1035,16 @@ class HybridCrypto:
             raise ValueError("Passphrase must be string with at least 8 characters")
         if len(data) == 0:
             raise ValueError("Data cannot be empty")
-        if len(data) > 100 * 1024 * 1024:  # 100MB limit
+        if len(data) > _MAX_PLAINTEXT_SIZE:  # 100MB limit
             raise ValueError("Data exceeds maximum size (100MB)")
         if kem_public_key is not None and not isinstance(kem_public_key, bytes):
             raise ValueError("kem_public_key must be bytes or None")
-        
+        if kem_public_key is not None and len(kem_public_key) == 0:
+            raise ValueError("kem_public_key must not be empty")
+
         if not HAS_CRYPTOGRAPHY:
             raise RuntimeError("Cryptography library not available")
-        
+
         # Generate random values (never reuse these!)
         salt = secrets.token_bytes(SecurityConfig.SALT_SIZE)  # For key derivation
         nonce = secrets.token_bytes(SecurityConfig.NONCE_SIZE)  # For AES-GCM
@@ -1017,32 +1052,36 @@ class HybridCrypto:
         pq_shared_secret = None
         kem_ciphertext = None
         
-        if kem_public_key:
+        if kem_public_key is not None:
             # Quantum-safe mode: use Kyber to establish shared secret
             kem_ciphertext, pq_shared_secret = self.pqc.kem_encapsulate(kem_public_key)
         
         # Derive the final encryption key (classical + PQC if available)
-        encryption_key = self.derive_hybrid_key(passphrase, salt, pq_shared_secret)
-        
+        classical_key, kdf_params = self._derive_classical_key_with_params(passphrase, salt)
+        encryption_key = self._combine_keys(classical_key, pq_shared_secret)
+
         # Encrypt the data with AES-256-GCM
         # Use AES-GCM for authenticated encryption
         aes_gcm = AESGCM(encryption_key)
         ciphertext = aes_gcm.encrypt(nonce, data, None)
-        
-        # Package encrypted data
+
+        # Package encrypted data. Record the KDF + parameters so decryption
+        # follows what was used here, not what is installed later.
+        is_hybrid = pq_shared_secret is not None
         package = {
-            "version": "2.0_PQC",
+            "version": "2.0_PQC" if is_hybrid else "2.0_PASSWORD",
             "salt": salt.hex(),
             "nonce": nonce.hex(),
             "ciphertext": ciphertext.hex(),
-            "kem_algorithm": self.pqc.kem_algorithm,
-            "sig_algorithm": self.pqc.sig_algorithm,
-            "hybrid_mode": True
+            "kdf": kdf_params,
+            "hybrid_mode": is_hybrid,
         }
-        
-        if kem_ciphertext:
+
+        if is_hybrid:
+            package["kem_algorithm"] = self.pqc.kem_algorithm
+            package["sig_algorithm"] = self.pqc.sig_algorithm
             package["kem_ciphertext"] = kem_ciphertext.hex()
-        
+
         return package
     
     def decrypt_with_pqc(self, package: Dict[str, Any], passphrase: str, kem_secret_key: bytes = None) -> bytes:
@@ -1097,21 +1136,31 @@ class HybridCrypto:
             raise ValueError(f"Invalid salt size: expected {SecurityConfig.SALT_SIZE}, got {len(salt)}")
         if len(nonce) != SecurityConfig.NONCE_SIZE:
             raise ValueError(f"Invalid nonce size: expected {SecurityConfig.NONCE_SIZE}, got {len(nonce)}")
-        if len(ciphertext) > 100 * 1024 * 1024:  # 100MB limit
+        # AES-GCM output = plaintext (<= 100 MiB) + 16-byte tag
+        if len(ciphertext) < _GCM_TAG_SIZE:
+            raise ValueError("Ciphertext shorter than the AES-GCM authentication tag")
+        if len(ciphertext) > _MAX_PLAINTEXT_SIZE + _GCM_TAG_SIZE:
             raise ValueError("Ciphertext exceeds maximum size")
-        
+
         pq_shared_secret = None
-        
-        if "kem_ciphertext" in package and kem_secret_key:
+
+        if "kem_ciphertext" in package:
             # Quantum-safe mode: recover the shared secret using Kyber
+            if not kem_secret_key:
+                raise ValueError("Package is PQC-protected: kem_secret_key is required")
             try:
                 kem_ciphertext = bytes.fromhex(package["kem_ciphertext"])
-            except ValueError as e:
+            except (ValueError, TypeError) as e:
                 raise ValueError(f"Invalid kem_ciphertext format: {e}")
             pq_shared_secret = self.pqc.kem_decapsulate(kem_secret_key, kem_ciphertext)
-        
-        # Derive the same encryption key we used to encrypt
-        decryption_key = self.derive_hybrid_key(passphrase, salt, pq_shared_secret)
+
+        # Derive the same encryption key we used to encrypt, using the KDF
+        # recorded in the package. Legacy packages (no "kdf" field) fall back
+        # to the locally preferred KDF, as before.
+        stored_kdf = package.get("kdf")
+        if stored_kdf is not None and not isinstance(stored_kdf, dict):
+            raise ValueError("Invalid package format: 'kdf' must be an object")
+        decryption_key = self.derive_hybrid_key(passphrase, salt, pq_shared_secret, kdf_params=stored_kdf)
         
         # Decrypt the data with AES-256-GCM
         aes_gcm = AESGCM(decryption_key)
