@@ -11,6 +11,18 @@
 
 A comprehensive **Python library** for post-quantum cryptographic dual USB backup operations with advanced hardware security features and side-channel attack countermeasures.
 
+> **SECURITY NOTICE — v0.15.7 (2026-12-02):** This release fixes four issues in hybrid encryption
+> (reported in [#4](https://github.com/Johnsonajibi/PostQuantum-DualUSB-Token-Library/issues/4))
+> and is recommended for all users:
+> ```bash
+> pip install --upgrade pqcdualusb
+> ```
+> Fixes include: hybrid packages now store the password KDF and its parameters so they restore
+> correctly across Argon2/scrypt environments, maximum-size (100 MiB) payloads now decrypt,
+> password-only packages are no longer labelled hybrid/PQC, and `allow_fallback=False` is now
+> honoured when every PQC backend fails to initialise. Stored KDF parameters are also range-checked.
+> Packages created by earlier versions can still be decrypted. See [CHANGELOG.md](CHANGELOG.md).
+
 > **SECURITY NOTICE — v0.15.6 (2026-09-27):** This release patches multiple security vulnerabilities
 > found during a full code audit. Users on v0.15.5 or earlier should upgrade immediately:
 > ```bash
