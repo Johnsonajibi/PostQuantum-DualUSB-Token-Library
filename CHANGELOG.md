@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.7] - 2026-12-02
+
 ### Fixed
 - Hybrid packages now record the password KDF and its parameters, and decryption uses them instead of whichever KDF is installed locally (issue #4).
 - `decrypt_with_pqc` accepts maximum-size payloads; the limit now allows for the 16-byte AES-GCM tag (issue #4).
